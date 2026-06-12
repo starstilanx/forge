@@ -158,6 +158,13 @@ public final class CMatchUI
     private final Map<EDocID, IVDoc<? extends ICDoc>> myDocs;
     private final TargetingOverlay targetingOverlay = new TargetingOverlay(this);
 
+    private final forge.screens.match.vfx.ParticleSystem vfxParticles =
+            new forge.screens.match.vfx.ParticleSystem();
+    private final forge.screens.match.vfx.VFXLayer vfxLayer =
+            new forge.screens.match.vfx.VFXLayer();
+    private forge.screens.match.vfx.VFXRenderer vfxRenderer;
+    private forge.screens.match.vfx.VFXController vfxController;
+
     private FCollectionView<PlayerView> sortedPlayers;
     private final Map<String, String> avatarImages = new HashMap<>();
     private boolean allHands;
@@ -342,6 +349,24 @@ public final class CMatchUI
         final List<VField> fields = new ArrayList<>();
         Singletons.getView().getLpnDocument().add(targetingOverlay.getPanel(), FView.TARGETING_LAYER);
         targetingOverlay.getPanel().setSize(Singletons.getControl().getDisplaySize());
+
+        final java.awt.Dimension displaySize = Singletons.getControl().getDisplaySize();
+        Singletons.getView().getLpnDocument().add(vfxLayer, FView.TARGETING_LAYER, 0);
+        vfxLayer.setSize(displaySize);
+        vfxLayer.addComponentListener(new java.awt.event.ComponentAdapter() {
+            @Override
+            public void componentResized(final java.awt.event.ComponentEvent e) {
+                if (vfxRenderer != null) {
+                    vfxRenderer.resize(vfxLayer.getWidth(), vfxLayer.getHeight());
+                }
+            }
+        });
+        if (vfxRenderer == null) {
+            vfxRenderer = new forge.screens.match.vfx.VFXRenderer(vfxParticles, displaySize.width, displaySize.height);
+            vfxRenderer.setLayer(vfxLayer);
+            vfxLayer.setRenderer(vfxRenderer);
+            vfxRenderer.start();
+        }
 
         int i = 0;
         for (final PlayerView p : sortedPlayers) {
@@ -1149,6 +1174,13 @@ public final class CMatchUI
             FView.SINGLETON_INSTANCE.getPnlInsets().setForegroundImage(FSkin.getIcon(FSkinProp.BG_MATCH), true);
         else
             FView.SINGLETON_INSTANCE.getPnlInsets().setForegroundImage((Image)null);
+
+        // Subscribe VFXController to the new game's event bus.
+        vfxParticles.clear();
+        vfxController = new forge.screens.match.vfx.VFXController(this, vfxParticles, vfxLayer);
+        getGameView().getGame().subscribeToEvents(vfxController);
+
+        GeminiChatWindow.getInstance().reset();
     }
 
     /**

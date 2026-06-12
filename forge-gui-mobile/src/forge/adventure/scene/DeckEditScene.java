@@ -1,5 +1,6 @@
 package forge.adventure.scene;
 
+import forge.Forge;
 import forge.adventure.data.AdventureEventData;
 import forge.screens.FScreen;
 
@@ -33,6 +34,7 @@ public class DeckEditScene extends ForgeScene {
         getScreen();
         screen.refresh();
         super.enter();
+        Forge.retainOnlyCurrentScreen();
     }
 
     @Override

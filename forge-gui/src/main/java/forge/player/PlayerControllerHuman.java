@@ -2189,7 +2189,7 @@ public class PlayerControllerHuman extends PlayerController implements IGameCont
         boolean result;
         while (true) {
             final CardView chosen = getGui().one(localizer.getMessage("lblChooseaPile"), cards);
-            if (chosen.equals(pileView1)) {
+            if (chosen == null || chosen.equals(pileView1)) {
                 result = true;
                 break;
             }

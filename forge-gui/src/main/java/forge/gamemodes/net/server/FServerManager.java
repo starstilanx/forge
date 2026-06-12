@@ -4,6 +4,7 @@ import forge.ai.LobbyPlayerAi;
 import forge.ai.PlayerControllerAi;
 import forge.game.Game;
 import forge.game.player.Player;
+import forge.gamemodes.match.GameLobby;
 import forge.gamemodes.match.HostedMatch;
 import forge.gamemodes.match.LobbySlot;
 import forge.gamemodes.match.LobbySlotType;
@@ -12,6 +13,8 @@ import forge.gamemodes.net.ChatMessage;
 import forge.gamemodes.net.CompatibleObjectDecoder;
 import forge.gamemodes.net.CompatibleObjectEncoder;
 import forge.gamemodes.net.NetworkLogConfig;
+import forge.gamemodes.net.adventure.AdventureNetSession;
+import forge.gamemodes.net.adventure.AdventureProtocolHandler;
 import forge.util.IHasForgeLog;
 import forge.gamemodes.net.event.*;
 import forge.gui.GuiBase;
@@ -74,7 +77,7 @@ public final class FServerManager implements IHasForgeLog {
     private EventLoopGroup bossGroup = new NioEventLoopGroup(1);
     private EventLoopGroup workerGroup = new NioEventLoopGroup();
     private UpnpService upnpService = null;
-    private ServerGameLobby localLobby;
+    private GameLobby localLobby;
     private ILobbyListener lobbyListener;
     private boolean UPnPMapped = false;
     private int port;
@@ -155,6 +158,33 @@ public final class FServerManager implements IHasForgeLog {
                                     new RegisterClientHandler(),
                                     new LobbyInputHandler(),
                                     new DeregisterClientHandler(),
+                                    new AdventureProtocolHandler(event -> {
+                                        final AdventureNetSession session = AdventureNetSession.getInstance();
+                                        if (session.isActiveHost() && session.serverLobby != null) {
+                                            if (event.type == forge.gamemodes.net.adventure.AdventureNetEvent.Type.PLAYER_MOVE
+                                                    && event.payload instanceof float[]) {
+                                                session.serverLobby.onClientMove((float[]) event.payload);
+                                            } else if (event.type == forge.gamemodes.net.adventure.AdventureNetEvent.Type.PLAYER_STATE
+                                                    && event.payload instanceof String[]) {
+                                                session.serverLobby.onClientPlayerState((String[]) event.payload);
+                                            } else if (event.type == forge.gamemodes.net.adventure.AdventureNetEvent.Type.EVENT_READY
+                                                    && event.payload instanceof Integer) {
+                                                session.eventReadyClients.add((Integer) event.payload);
+                                            } else if (event.type == forge.gamemodes.net.adventure.AdventureNetEvent.Type.BATTLE_REQUEST
+                                                    && event.payload != null) {
+                                                // Client wants to start a co-op battle.  Pull the host's MapStage into beginDuel
+                                                // on the GDX thread so the host runs the same flow they'd run on a host-initiated
+                                                // collision — that path calls serverLobby.initiateBattle() which broadcasts
+                                                // BATTLE_INIT to everyone (including the requester).
+                                                final java.io.Serializable enemyPayload = event.payload;
+                                                final java.util.function.Consumer<java.io.Serializable> cb =
+                                                        session.onBattleRequestCallback;
+                                                if (cb != null) cb.accept(enemyPayload);
+                                            } else if (isTradeEvent(event.type)) {
+                                                session.serverLobby.routeTradeEvent(event);
+                                            }
+                                        }
+                                    }),
                                     new GameServerHandler());
                         }
                     });
@@ -372,7 +402,25 @@ public final class FServerManager implements IHasForgeLog {
         to.send(event);
     }
 
-    public void setLobby(final ServerGameLobby lobby) {
+    private static boolean isTradeEvent(final forge.gamemodes.net.adventure.AdventureNetEvent.Type type) {
+        return type == forge.gamemodes.net.adventure.AdventureNetEvent.Type.TRADE_REQUEST
+            || type == forge.gamemodes.net.adventure.AdventureNetEvent.Type.TRADE_RESPONSE
+            || type == forge.gamemodes.net.adventure.AdventureNetEvent.Type.TRADE_UPDATE
+            || type == forge.gamemodes.net.adventure.AdventureNetEvent.Type.TRADE_READY
+            || type == forge.gamemodes.net.adventure.AdventureNetEvent.Type.TRADE_CANCEL;
+    }
+
+    /** Send an event to the single remote client occupying the given slot index. No-op if not found. */
+    public void sendToSlot(final forge.gamemodes.net.event.NetEvent event, final int slotIndex) {
+        for (final RemoteClient client : clients.values()) {
+            if (client.getIndex() == slotIndex) {
+                broadcastTo(event, client);
+                return;
+            }
+        }
+    }
+
+    public void setLobby(final GameLobby lobby) {
         this.localLobby = lobby;
     }
 
@@ -980,6 +1028,9 @@ public final class FServerManager implements IHasForgeLog {
                         client.setIndex(index);
                         client.setLibgdx(event.isLibgdx());
                         if (index > 0) {
+                            if (localLobby instanceof ServerAdventureLobby advLobby) {
+                                advLobby.syncExistingPlayersTo(client);
+                            }
                             broadcast(new MessageEvent(String.format("%s joined the lobby.", event.getUsername())));
                             broadcastTo(new MessageEvent(formatAfkTimeoutMessage()),
                                     Collections.singleton(client));
@@ -1004,6 +1055,7 @@ public final class FServerManager implements IHasForgeLog {
                 }
             } else if (msg instanceof UpdateLobbyPlayerEvent event) {
                 updateSlot(client.getIndex(), event);
+                updateLobbyState();
             }
             // Note: MessageEvent is handled by MessageHandler, not here
             // to avoid duplicate display on host's chat

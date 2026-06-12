@@ -99,6 +99,8 @@ public class GameHUD extends Stage {
     private final Group hudGroup = new Group();
     private final Group menuGroup = new Group();
     private final Group avatarGroup = new Group();
+    /** Shown only during multiplayer when other players are on the map. */
+    private TextraButton tradeButton;
 
     private GameHUD(GameStage gameStage) {
         super(new ScalingViewport(Scaling.stretch, Scene.getIntendedWidth(), Scene.getIntendedHeight()), gameStage.getBatch());
@@ -251,6 +253,11 @@ public class GameHUD extends Stage {
         avatarGroup.addActor(avatar);
         avatarGroup.addActor(avatarborder);
         ui.addActor(avatarGroup);
+
+        // Trade button — only visible during multiplayer on the world map.
+        tradeButton = Controls.newTextButton("[CYAN]Trade", () -> WorldStage.getInstance().initiateTradeWithNearest());
+        tradeButton.setVisible(false);
+        ui.addActor(tradeButton);
     }
 
     private void openMap() {
@@ -438,6 +445,16 @@ public class GameHUD extends Stage {
             updateBookmarkActor(MapStage.getInstance().getChanges().isBookmarked());
         updateEnemyCounter();
         avatarGroup.setZIndex(ui.getChildren().size);
+
+        // Show the trade button only on the world map during multiplayer.
+        final forge.gamemodes.net.adventure.AdventureNetSession netSession =
+                forge.gamemodes.net.adventure.AdventureNetSession.getInstance();
+        final boolean showTrade = netSession.isMultiplayer && !MapStage.getInstance().isInMap();
+        tradeButton.setVisible(showTrade);
+        if (showTrade) {
+            tradeButton.pack();
+            tradeButton.setPosition(getWidth() - tradeButton.getWidth() - 4, 4);
+        }
     }
 
     void updateKeys() {

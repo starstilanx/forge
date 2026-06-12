@@ -1,5 +1,6 @@
 package forge.adventure.stage;
 
+import com.badlogic.gdx.Gdx;
 import com.badlogic.gdx.Input;
 import com.badlogic.gdx.controllers.Controller;
 import com.badlogic.gdx.files.FileHandle;
@@ -33,9 +34,12 @@ import forge.adventure.data.DialogData;
 import forge.adventure.data.EffectData;
 import forge.adventure.data.PointOfInterestData;
 import forge.adventure.pointofintrest.PointOfInterest;
+import forge.adventure.data.EnemyData;
+import forge.adventure.scene.DuelScene;
 import forge.adventure.scene.Scene;
 import forge.adventure.scene.StartScene;
 import forge.adventure.scene.TileMapScene;
+import forge.adventure.util.Reward;
 import forge.adventure.util.Config;
 import forge.adventure.util.Controls;
 import forge.adventure.util.Current;
@@ -51,6 +55,11 @@ import forge.card.ColorSet;
 import forge.deck.Deck;
 import forge.deck.DeckProxy;
 import forge.game.GameType;
+import forge.adventure.character.RemotePlayerSprite;
+import forge.gamemodes.match.LobbySlot;
+import forge.gamemodes.match.LobbySlotType;
+import forge.gamemodes.net.adventure.AdventureNetEvent;
+import forge.gamemodes.net.adventure.AdventureNetSession;
 import forge.gui.FThreads;
 import forge.gui.GuiBase;
 import forge.screens.CoverScreen;
@@ -58,6 +67,7 @@ import forge.util.MyRandom;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Map.Entry;
 
 /**
  * Base class to render a player sprite on a map
@@ -274,6 +284,371 @@ public abstract class GameStage extends Stage {
 
     HashMap<PlayerModification, Float> currentModifications = new HashMap<>();
 
+    // -------------------------------------------------------------------------
+    // Multiplayer — remote player sprites and position sync
+    // -------------------------------------------------------------------------
+
+    private static final float NET_TICK_RATE = 0.05f; // 20 Hz
+    private float netTickAccumulator = 0f;
+    /** Slot index → remote sprite for every other player in this stage. */
+    protected final Map<Integer, RemotePlayerSprite> remotePlayers = new HashMap<>();
+
+    /** Create a remote player sprite and add it to this stage's scene graph. */
+    public void addRemotePlayer(final int slotIndex, final String name, final String spritePath,
+                                final float spawnX, final float spawnY) {
+        if (remotePlayers.containsKey(slotIndex)) return;
+        final RemotePlayerSprite sprite = new RemotePlayerSprite(
+                slotIndex, name, spritePath, spawnX, spawnY);
+        remotePlayers.put(slotIndex, sprite);
+        foregroundSprites.addActor(sprite);
+    }
+
+    /** Update the target position of a remote player's sprite (called on PLAYER_MOVE). */
+    public void updateRemotePlayer(final int slotIndex, final float x, final float y) {
+        final RemotePlayerSprite sprite = remotePlayers.get(slotIndex);
+        if (sprite != null) sprite.setTargetPosition(x, y);
+    }
+
+    /** Swap the sprite atlas for a remote player (called on PLAYER_STATE). */
+    public void applyRemotePlayerSprite(final int slotIndex, final String spriteName) {
+        final RemotePlayerSprite sprite = remotePlayers.get(slotIndex);
+        if (sprite != null) sprite.updateSprite(spriteName);
+    }
+
+    /** Remove and dispose a remote player's sprite (called on PLAYER_LEAVE). */
+    public void removeRemotePlayer(final int slotIndex) {
+        final RemotePlayerSprite sprite = remotePlayers.remove(slotIndex);
+        if (sprite != null) sprite.remove();
+    }
+
+    /** Collect all player positions as a flat array { p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y }. */
+    public float[] collectPlayerPositions() {
+        final float[] out = new float[8];
+        if (player != null) {
+            out[0] = player.pos().x;
+            out[1] = player.pos().y;
+        }
+        for (final Entry<Integer, RemotePlayerSprite> entry : remotePlayers.entrySet()) {
+            final int slot = entry.getKey();
+            if (slot >= 1 && slot <= 3) {
+                out[slot * 2]     = entry.getValue().pos().x;
+                out[slot * 2 + 1] = entry.getValue().pos().y;
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Build the full 10-field PLAYER_STATE payload that the host needs in order to
+     * reconstruct this client's RegisteredPlayer at battle start: slot, sprite, hp,
+     * main deck, commander section, and aggregated item/blessing battle effects.
+     *
+     * Used by both the PLAYER_JOIN "isMe" handler (initial send) and WorldStage.enter()
+     * (re-send after returning to the world map).  Both call sites must use the same
+     * 10-field shape — sending a shorter array overwrites the cached state on the
+     * server and causes the host to start the next battle without the client's
+     * commander or gear effects.
+     */
+    public static String[] buildClientPlayerStatePayload(final int slotIndex) {
+        // Prefer an active event-draft deck (held on AdventureNetSession.activeEventDeck) so the
+        // host's RegisteredPlayer for this slot is built from the cards the client actually picked
+        // during the shared-seed draft — not the player's pre-event main deck.
+        final Object activeEventDeckObj = AdventureNetSession.getInstance().activeEventDeck;
+        final Deck myDeck = (activeEventDeckObj instanceof Deck)
+                ? (Deck) activeEventDeckObj
+                : Current.player().getSelectedDeck();
+        final String ds = myDeck != null ? myDeck.getMain().toCardList("\n") : "";
+        final forge.deck.CardPool cmdPool = (myDeck != null)
+                ? myDeck.get(forge.deck.DeckSection.Commander) : null;
+        final String cs = (cmdPool != null && !cmdPool.isEmpty())
+                ? cmdPool.toCardList("\n") : "";
+        int effectLifeMod = 0, effectHandMod = 0;
+        int effectShards = Current.player().getShards();
+        final StringBuilder effectBfCards  = new StringBuilder();
+        final StringBuilder effectCmdCards = new StringBuilder();
+        for (Long itemId : Current.player().getEquippedItems()) {
+            final forge.adventure.data.ItemData itm = Current.player().getEquippedItem(itemId);
+            if (itm == null || itm.effect == null) continue;
+            effectLifeMod += itm.effect.lifeModifier;
+            effectHandMod += itm.effect.changeStartCards;
+            effectShards  += itm.effect.extraManaShards;
+            if (itm.effect.startBattleWithCard != null)
+                for (String c : itm.effect.startBattleWithCard) {
+                    if (effectBfCards.length() > 0) effectBfCards.append('\n');
+                    effectBfCards.append(c);
+                }
+            if (itm.effect.startBattleWithCardInCommandZone != null)
+                for (String c : itm.effect.startBattleWithCardInCommandZone) {
+                    if (effectCmdCards.length() > 0) effectCmdCards.append('\n');
+                    effectCmdCards.append(c);
+                }
+        }
+        final forge.adventure.data.EffectData blessing = Current.player().getBlessing();
+        if (blessing != null) {
+            effectLifeMod += blessing.lifeModifier;
+            effectHandMod += blessing.changeStartCards;
+            effectShards  += blessing.extraManaShards;
+            if (blessing.startBattleWithCard != null)
+                for (String c : blessing.startBattleWithCard) {
+                    if (effectBfCards.length() > 0) effectBfCards.append('\n');
+                    effectBfCards.append(c);
+                }
+            if (blessing.startBattleWithCardInCommandZone != null)
+                for (String c : blessing.startBattleWithCardInCommandZone) {
+                    if (effectCmdCards.length() > 0) effectCmdCards.append('\n');
+                    effectCmdCards.append(c);
+                }
+        }
+        return new String[]{
+                String.valueOf(slotIndex),
+                Current.player().spriteName(),
+                String.valueOf(Current.player().getLife()),
+                ds, cs,
+                String.valueOf(effectLifeMod),
+                String.valueOf(effectHandMod),
+                String.valueOf(effectShards),
+                effectBfCards.toString(),
+                effectCmdCards.toString()
+        };
+    }
+
+    /** Unfreeze the map and restore pre-battle positions (called on BATTLE_END). */
+    public void resumeAfterBattle() {
+        Forge.advFreezePlayerControls = false;
+        final AdventureNetSession netSession = AdventureNetSession.getInstance();
+        if (netSession.isActiveHost()) {
+            if (player != null) {
+                player.setPosition(
+                        netSession.serverLobby.getPreBattleX(0),
+                        netSession.serverLobby.getPreBattleY(0));
+            }
+            for (final Entry<Integer, RemotePlayerSprite> entry : remotePlayers.entrySet()) {
+                final int slot = entry.getKey();
+                entry.getValue().snapToPosition(
+                        netSession.serverLobby.getPreBattleX(slot),
+                        netSession.serverLobby.getPreBattleY(slot));
+            }
+        }
+    }
+
+    /**
+     * Register this stage as the event listener on the ClientAdventureLobby.
+     * The listener is an instance method so all callbacks reference {@code this} stage,
+     * ensuring that remote sprites are added to the correct scene graph when stages change.
+     */
+    public void registerClientListener() {
+        final AdventureNetSession session = AdventureNetSession.getInstance();
+        if (!session.isActiveClient()) return;
+        final GameStage self = this;
+        session.clientLobby.setEventListener(event -> {
+            switch (event.type) {
+                case MAP_SYNC:
+                    if (event.payload instanceof byte[]) {
+                        final byte[] syncBytes = (byte[]) event.payload;
+                        Gdx.app.postRunnable(() -> {
+                            forge.adventure.scene.LobbyScene.applySyncPayload(syncBytes);
+                        });
+                    }
+                    break;
+                case PLAYER_MOVE:
+                    if (event.payload instanceof float[]) {
+                        final float[] pos = (float[]) event.payload;
+                        Gdx.app.postRunnable(() -> {
+                            for (int slot = 0; slot < 4 && slot * 2 + 1 < pos.length; slot++) {
+                                if (slot == session.mySlotIndex) continue;
+                                // Skip world-map updates for players inside a POI: their
+                                // PLAYER_MOVE carries local map coordinates, not world coords.
+                                // When both players are in the same MapStage the coordinates
+                                // match and updates should be applied normally.
+                                if (session.slotsInPoi.contains(slot) && !(self instanceof MapStage)) continue;
+                                // Diagnostic: warn once if PLAYER_MOVE arrives for a slot we have no sprite for.
+                                if (self.remotePlayers.get(slot) == null && slot == 0
+                                        && self instanceof MapStage) {
+                                    System.err.println("[AdventureMP] WARN: PLAYER_MOVE for host slot 0 in MapStage "
+                                            + "but no sprite exists. remotePlayerNames="
+                                            + session.remotePlayerNames + " known sprites="
+                                            + self.remotePlayers.keySet());
+                                }
+                                self.updateRemotePlayer(slot, pos[slot * 2], pos[slot * 2 + 1]);
+                            }
+                        });
+                    }
+                    break;
+                case PLAYER_JOIN:
+                    if (event.payload instanceof String[]) {
+                        final String[] data = (String[]) event.payload;
+                        if (data.length >= 4) {
+                            final int slot = Integer.parseInt(data[0]);
+                            final String joinName = data[1];
+                            final float sx = Float.parseFloat(data[2]);
+                            final float sy = Float.parseFloat(data[3]);
+                            session.remotePlayerNames.put(slot, joinName);
+                            // Use slot index only — name comparison incorrectly matches when both
+                            // players happen to share the same character name.
+                            final boolean isMe = session.clientLobby != null
+                                    && session.clientLobby.getLocalPlayer() == slot;
+                            if (isMe) {
+                                session.mySlotIndex = slot;
+                                // WorldStage.enter() skipped PLAYER_STATE because mySlotIndex
+                                // was -1 at that time (pending events not yet processed).
+                                // Now that we know our slot, send the full state with deck.
+                                if (session.client != null) {
+                                    try {
+                                        session.client.send(new AdventureNetEvent(
+                                                AdventureNetEvent.Type.PLAYER_STATE,
+                                                buildClientPlayerStatePayload(slot)));
+                                    } catch (final Exception ex) {
+                                        System.err.println("[AdventureMP] Failed to send PLAYER_STATE: " + ex.getMessage());
+                                    }
+                                }
+                                break; // don't create a sprite for ourselves
+                            }
+                            final String[] state = session.remotePlayerStates.get(slot);
+                            final String spritePath = (state != null && state.length > 0)
+                                    ? state[0] : Current.player().spriteName();
+                            Gdx.app.postRunnable(() -> self.addRemotePlayer(slot, joinName, spritePath, sx, sy));
+                        }
+                    }
+                    break;
+                case PLAYER_LEAVE:
+                    if (event.payload instanceof Integer) {
+                        final int idx = (Integer) event.payload;
+                        session.remotePlayerNames.remove(idx);
+                        Gdx.app.postRunnable(() -> self.removeRemotePlayer(idx));
+                    }
+                    break;
+                case BATTLE_INIT:
+                    Gdx.app.postRunnable(() -> {
+                        Forge.advFreezePlayerControls = true;
+                        forge.adventure.scene.DuelScene.instance().enterAsNetworkClient(event.payload);
+                    });
+                    break;
+                case BATTLE_END: {
+                    // Payload is String[] where [0]="true"/"false" (winner) and [1..] are
+                    // serialized reward descriptors generated by the host.  The old Boolean
+                    // payload is accepted as a legacy fallback (no rewards in that case).
+                    final String[] battlePayload = (event.payload instanceof String[])
+                            ? (String[]) event.payload : null;
+                    final boolean humanWon = battlePayload != null
+                            ? Boolean.parseBoolean(battlePayload[0])
+                            : Boolean.TRUE.equals(event.payload);
+                    Gdx.app.postRunnable(() -> {
+                        self.resumeAfterBattle();
+                        if (humanWon) {
+                            // Increment win counter unconditionally — rewards are optional.
+                            Current.player().win();
+                            if (battlePayload != null && battlePayload.length > 1) {
+                                final Array<Reward> rewards = new Array<>();
+                                for (int i = 1; i < battlePayload.length; i++) {
+                                    final Reward r = DuelScene.deserializeReward(battlePayload[i]);
+                                    if (r != null) rewards.add(r);
+                                }
+                                // Hand rewards to DuelScene — it will show RewardScene
+                                // either immediately (if GameEnd hasn't fired yet) or
+                                // via a fallback postRunnable (if GameEnd already ran).
+                                DuelScene.instance().setPendingClientRewards(rewards);
+                            }
+                        }
+                    });
+                    break;
+                }
+                case PLAYER_ENTER_POI:
+                    // Host entered a POI: their subsequent PLAYER_MOVE packets carry local
+                    // map coordinates, not world coordinates. Freeze the world-map sprite so
+                    // it stays at the POI entrance rather than jumping to a wrong position.
+                    // If this client is already in MapStage (same town), updates still apply.
+                    session.slotsInPoi.add(0);
+                    break;
+                case PLAYER_EXIT_POI:
+                    session.slotsInPoi.remove(0);
+                    break;
+                case PLAYER_STATE:
+                    if (event.payload instanceof String[]) {
+                        final String[] stateData = (String[]) event.payload;
+                        if (stateData.length >= 3) {
+                            final int slotIdx = Integer.parseInt(stateData[0]);
+                            final String spriteName = stateData[1];
+                            final String hp = stateData[2];
+                            session.remotePlayerStates.put(slotIdx, new String[]{ spriteName, hp });
+                            Gdx.app.postRunnable(() -> self.applyRemotePlayerSprite(slotIdx, spriteName));
+                        }
+                    }
+                    break;
+                case EVENT_INIT:
+                    if (event.payload instanceof forge.adventure.data.AdventureEventData) {
+                        final forge.adventure.data.AdventureEventData remoteEvent =
+                                (forge.adventure.data.AdventureEventData) event.payload;
+                        session.activeEventData = remoteEvent;
+                        session.activeEventDeck = null; // reset until client commits a drafted deck
+                        Gdx.app.postRunnable(() -> {
+                            // Open the same EventScene as the host with the deserialized event.
+                            // Status arrives as Entered (host paid the entry fee) so we go straight
+                            // to the draft / deck-build UI; no entry-fee dialog on the client side.
+                            Forge.switchScene(forge.adventure.scene.EventScene.instance(
+                                    forge.adventure.scene.GameScene.instance(), remoteEvent, null));
+                        });
+                    }
+                    break;
+                case TRADE_REQUEST: {
+                    if (!(event.payload instanceof int[])) break;
+                    final int[] p = (int[]) event.payload;
+                    final int fromSlot = p[0];
+                    final String fromName = session.remotePlayerNames.getOrDefault(fromSlot, "Player " + fromSlot);
+                    Gdx.app.postRunnable(() -> {
+                        forge.adventure.scene.TradeScene.instance().showIncomingRequest(fromSlot, fromName);
+                    });
+                    break;
+                }
+                case TRADE_RESPONSE: {
+                    if (!(event.payload instanceof int[])) break;
+                    final int[] p = (int[]) event.payload;
+                    final boolean accepted = p.length > 2 && p[2] == 1;
+                    final int partnerSlot = p[1]; // the responder
+                    if (accepted) {
+                        session.tradePartnerSlot = partnerSlot;
+                        final String partnerName = session.remotePlayerNames.getOrDefault(partnerSlot, "Player " + partnerSlot);
+                        Gdx.app.postRunnable(() -> {
+                            forge.adventure.scene.TradeScene.instance().enterAsTradePeer(partnerSlot, partnerName);
+                            Forge.switchScene(forge.adventure.scene.TradeScene.instance());
+                        });
+                    } else {
+                        Gdx.app.postRunnable(() ->
+                            forge.adventure.scene.TradeScene.instance().showDeclined());
+                    }
+                    break;
+                }
+                case TRADE_UPDATE:
+                    if (event.payload instanceof String[]) {
+                        final String[] data = (String[]) event.payload;
+                        Gdx.app.postRunnable(() ->
+                            forge.adventure.scene.TradeScene.instance().updatePartnerOffer(data));
+                    }
+                    break;
+                case TRADE_READY:
+                    if (event.payload instanceof int[]) {
+                        final int[] p = (int[]) event.payload;
+                        final boolean ready = p.length > 1 && p[1] == 1;
+                        Gdx.app.postRunnable(() ->
+                            forge.adventure.scene.TradeScene.instance().setPartnerReady(ready));
+                    }
+                    break;
+                case TRADE_CANCEL:
+                    Gdx.app.postRunnable(() ->
+                        forge.adventure.scene.TradeScene.instance().onTradeCancelled());
+                    break;
+                case TRADE_COMPLETE:
+                    if (event.payload instanceof String[]) {
+                        final String[] data = (String[]) event.payload;
+                        Gdx.app.postRunnable(() ->
+                            forge.adventure.scene.TradeScene.instance().applyTradeComplete(data, session.mySlotIndex));
+                    }
+                    break;
+                default:
+                    break;
+            }
+        });
+    }
+
     public void modifyPlayer(PlayerModification mod, float value) {
         currentModifications.merge(mod, value, Float::sum);
     }
@@ -402,6 +777,44 @@ public abstract class GameStage extends Stage {
 
 
         onActing(delta);
+
+        // ---- Multiplayer network tick ----
+        if (player != null) {
+            final AdventureNetSession netSession = AdventureNetSession.getInstance();
+            if (netSession.isActiveHost()) {
+                netSession.serverLobby.updateHostPosition(player.pos().x, player.pos().y);
+                netTickAccumulator += delta;
+                if (netTickAccumulator >= NET_TICK_RATE) {
+                    netTickAccumulator -= NET_TICK_RATE;
+                    // Refresh host-side remote sprites from accumulated client positions.
+                    final float[] allPos = netSession.serverLobby.getAllPositions();
+                    for (final Entry<Integer, RemotePlayerSprite> entry : remotePlayers.entrySet()) {
+                        final int slot = entry.getKey();
+                        if (slot * 2 + 1 < allPos.length) {
+                            entry.getValue().setTargetPosition(allPos[slot * 2], allPos[slot * 2 + 1]);
+                        }
+                    }
+                    netSession.serverLobby.broadcastAllPositions();
+                }
+            } else if (netSession.isActiveClient() && netSession.clientLobby != null) {
+                if (!netSession.clientLobby.hasEventListener()) {
+                    registerClientListener();
+                } else {
+                    // Send own position to server 20 Hz.
+                    netTickAccumulator += delta;
+                    if (netTickAccumulator >= NET_TICK_RATE && netSession.mySlotIndex >= 0
+                            && netSession.client != null) {
+                        netTickAccumulator -= NET_TICK_RATE;
+                        try {
+                            netSession.client.send(new AdventureNetEvent(
+                                    AdventureNetEvent.Type.PLAYER_MOVE,
+                                    new float[]{ (float) netSession.mySlotIndex,
+                                            player.pos().x, player.pos().y }));
+                        } catch (final Exception ignored) { }
+                    }
+                }
+            }
+        }
     }
 
     private void onRemoveEffect(PlayerModification mod) {
@@ -590,6 +1003,151 @@ public abstract class GameStage extends Stage {
 
     public void enter() {
         stop();
+        netTickAccumulator = 0f;
+
+        // --- Multiplayer: rebuild remote sprites for this stage's scene graph ---
+        for (final RemotePlayerSprite s : remotePlayers.values()) s.remove();
+        remotePlayers.clear();
+
+        final AdventureNetSession session = AdventureNetSession.getInstance();
+        if (session.isMultiplayer) {
+            if (session.isActiveClient() && session.clientLobby != null) {
+                // Force re-registration so registerClientListener() captures `this` stage.
+                session.clientLobby.clearEventListener();
+                // Spawn remote sprites at our own player position rather than (0, 0).  In a dungeon
+                // (0, 0) is the bottom-left corner of the tile map and is usually off-screen, so a
+                // newly-created remote sprite stayed invisible until PLAYER_MOVE lerped it inward.
+                // Spawning at our position keeps the sprite on-screen immediately; the next
+                // PLAYER_MOVE packet will move it to the actual remote location.
+                final float spawnX = (player != null) ? player.pos().x : 0f;
+                final float spawnY = (player != null) ? player.pos().y : 0f;
+                System.out.println("[AdventureMP] client " + getClass().getSimpleName()
+                        + ".enter: remotePlayerNames=" + session.remotePlayerNames
+                        + " mySlot=" + session.mySlotIndex
+                        + " slotsInPoi=" + session.slotsInPoi
+                        + " spawn=(" + spawnX + "," + spawnY + ")");
+                for (final Entry<Integer, String> entry : session.remotePlayerNames.entrySet()) {
+                    final int slot = entry.getKey();
+                    if (slot == session.mySlotIndex) continue;
+                    final String[] state = session.remotePlayerStates.get(slot);
+                    final String spritePath = (state != null && state.length > 0)
+                            ? state[0] : Current.player().spriteName();
+                    System.out.println("[AdventureMP] client adding remote sprite slot=" + slot
+                            + " name=" + entry.getValue() + " sprite=" + spritePath);
+                    addRemotePlayer(slot, entry.getValue(), spritePath, spawnX, spawnY);
+                }
+            } else if (session.isActiveHost() && session.serverLobby != null) {
+                // Host is always slot 0 — set explicitly since clientLobby is null for the host.
+                session.mySlotIndex = 0;
+                if (session.clientLobby != null && session.clientLobby.getLocalPlayer() >= 0) {
+                    session.mySlotIndex = session.clientLobby.getLocalPlayer();
+                }
+                for (int i = 1; i < session.serverLobby.getNumberOfSlots(); i++) {
+                    final LobbySlot s = session.serverLobby.getSlot(i);
+                    if (s != null && s.getType() == LobbySlotType.REMOTE && s.getName() != null) {
+                        final float[] allPos = session.serverLobby.getAllPositions();
+                        // Fall back to host position if client position not yet received.
+                        final float sx = allPos[i * 2] != 0f ? allPos[i * 2] : allPos[0];
+                        final float sy = allPos[i * 2 + 1] != 0f ? allPos[i * 2 + 1] : allPos[1];
+                        final String[] state = session.remotePlayerStates.get(i);
+                        final String spritePath = (state != null && state.length > 0)
+                                ? state[0] : Current.player().spriteName();
+                        addRemotePlayer(i, s.getName(), spritePath, sx, sy);
+                    }
+                }
+                // Callbacks so the host stage stays in sync for both new joins and state updates.
+                final GameStage self = this;
+                session.onPlayerJoinCallback = slotIndex -> {
+                    final LobbySlot s2 = session.serverLobby.getSlot(slotIndex);
+                    Gdx.app.postRunnable(() -> {
+                        if (s2 != null && s2.getName() != null) {
+                            final float[] allPos = session.serverLobby.getAllPositions();
+                            // Use client's known position; fall back to host position if unknown.
+                            final float sx = allPos[slotIndex * 2] != 0f ? allPos[slotIndex * 2] : allPos[0];
+                            final float sy = allPos[slotIndex * 2 + 1] != 0f ? allPos[slotIndex * 2 + 1] : allPos[1];
+                            final String[] state = session.remotePlayerStates.get(slotIndex);
+                            final String spritePath = (state != null && state.length > 0)
+                                    ? state[0] : Current.player().spriteName();
+                            self.addRemotePlayer(slotIndex, s2.getName(), spritePath, sx, sy);
+                        }
+                    });
+                };
+                session.onRemotePlayerStateCallback = (slotIndex, spriteName) ->
+                        Gdx.app.postRunnable(() -> self.applyRemotePlayerSprite(slotIndex, spriteName));
+                // BATTLE_REQUEST: a client asked us to start a co-op battle.  Run the host's
+                // beginDuel path on the GDX thread so it broadcasts BATTLE_INIT to everyone.
+                // We synthesize a transient EnemySprite from the EnemyData payload — it's only
+                // used to satisfy the existing beginDuel signature and feeds DuelScene.initDuels.
+                session.onBattleRequestCallback = (payload) -> {
+                    if (!(payload instanceof forge.adventure.data.EnemyData)) return;
+                    final forge.adventure.data.EnemyData enemyData =
+                            (forge.adventure.data.EnemyData) payload;
+                    Gdx.app.postRunnable(() -> {
+                        final forge.adventure.character.EnemySprite mob =
+                                new forge.adventure.character.EnemySprite(enemyData);
+                        MapStage.getInstance().beginDuel(mob);
+                    });
+                };
+                // Trade events targeting the host (slot 0) or from the host's partner.
+                session.onTradeEventCallback = (tradeEvent) -> {
+                    switch (tradeEvent.type) {
+                        case TRADE_REQUEST: {
+                            if (!(tradeEvent.payload instanceof int[])) break;
+                            final int fromSlot = ((int[]) tradeEvent.payload)[0];
+                            final String fromName = session.remotePlayerNames.getOrDefault(fromSlot, "Player " + fromSlot);
+                            Gdx.app.postRunnable(() ->
+                                forge.adventure.scene.TradeScene.instance().showIncomingRequest(fromSlot, fromName));
+                            break;
+                        }
+                        case TRADE_RESPONSE: {
+                            if (!(tradeEvent.payload instanceof int[])) break;
+                            final int[] p = (int[]) tradeEvent.payload;
+                            final boolean accepted = p.length > 2 && p[2] == 1;
+                            if (accepted) {
+                                session.tradePartnerSlot = p[1];
+                                final String partnerName = session.remotePlayerNames.getOrDefault(p[1], "Player " + p[1]);
+                                Gdx.app.postRunnable(() -> {
+                                    forge.adventure.scene.TradeScene.instance().enterAsTradePeer(p[1], partnerName);
+                                    Forge.switchScene(forge.adventure.scene.TradeScene.instance());
+                                });
+                            } else {
+                                Gdx.app.postRunnable(() ->
+                                    forge.adventure.scene.TradeScene.instance().showDeclined());
+                            }
+                            break;
+                        }
+                        case TRADE_UPDATE:
+                            if (tradeEvent.payload instanceof String[]) {
+                                final String[] data = (String[]) tradeEvent.payload;
+                                Gdx.app.postRunnable(() ->
+                                    forge.adventure.scene.TradeScene.instance().updatePartnerOffer(data));
+                            }
+                            break;
+                        case TRADE_READY:
+                            if (tradeEvent.payload instanceof int[]) {
+                                final boolean ready = ((int[]) tradeEvent.payload)[1] == 1;
+                                Gdx.app.postRunnable(() ->
+                                    forge.adventure.scene.TradeScene.instance().setPartnerReady(ready));
+                            }
+                            break;
+                        case TRADE_CANCEL:
+                            Gdx.app.postRunnable(() ->
+                                forge.adventure.scene.TradeScene.instance().onTradeCancelled());
+                            break;
+                        case TRADE_COMPLETE:
+                            if (tradeEvent.payload instanceof String[]) {
+                                final String[] data = (String[]) tradeEvent.payload;
+                                Gdx.app.postRunnable(() ->
+                                    forge.adventure.scene.TradeScene.instance().applyTradeComplete(data, 0));
+                            }
+                            break;
+                        default:
+                            break;
+                    }
+                };
+            }
+        }
+
         if (!extraAnnouncement.isEmpty()) {
             showImageDialog(extraAnnouncement, null, this::clearExtraAnnouncement);
         }

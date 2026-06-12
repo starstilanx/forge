@@ -29,4 +29,9 @@ public class SettingData {
     public boolean bindEquipmentLoadoutsToDecks;
     public boolean drawChevronsToHiddenEnemiesInClearQuest;
     public boolean preferEraMatchedTokenArt;
+    public boolean enableGeminiAi;
+    public String geminiModel;
+    public boolean useVertexAi;
+    public String vertexProject;
+    public String vertexLocation;
 }

@@ -18,6 +18,8 @@ import forge.adventure.scene.TileMapScene;
 import forge.adventure.util.*;
 import forge.adventure.world.World;
 import forge.adventure.world.WorldSave;
+import forge.gamemodes.net.adventure.AdventureNetEvent;
+import forge.gamemodes.net.adventure.AdventureNetSession;
 import forge.gui.FThreads;
 import forge.haptic.HapticEngine;
 import forge.localinstance.properties.ForgePreferences.FPref;
@@ -233,6 +235,11 @@ public class WorldStage extends GameStage implements SaveFileContent {
             TileMapScene.instance().load(poi);
             stop();
             TileMapScene.instance().setFromWorldMap(true);
+            final forge.gamemodes.net.adventure.AdventureNetSession netSession =
+                    forge.gamemodes.net.adventure.AdventureNetSession.getInstance();
+            if (netSession.isActiveHost()) {
+                netSession.serverLobby.broadcastPoiEntry(poi.getID());
+            }
             Forge.switchScene(TileMapScene.instance());
         } catch (Exception e) {
             System.err.println("Error loading map...");
@@ -409,7 +416,97 @@ public class WorldStage extends GameStage implements SaveFileContent {
         setBounds(WorldSave.getCurrentSave().getWorld().getWidthInPixels(), WorldSave.getCurrentSave().getWorld().getHeightInPixels());
         GridPoint2 pos = background.translateFromWorldToChunk(player.getX(), player.getY());
         background.loadChunk(pos.x, pos.y);
+
+        // Seed allPositions with the actual player position BEFORE super.enter() creates remote
+        // sprites.  Without this, allPositions[0] is 0,0 and client sprites spawn off-screen.
+        final AdventureNetSession netSession = AdventureNetSession.getInstance();
+        if (netSession.isActiveHost()) {
+            netSession.serverLobby.updateHostPosition(player.getX(), player.getY());
+        }
+
         super.enter();
+
+        // Publish a fresh world snapshot so connecting clients get current state.
+        if (netSession.isActiveHost()) {
+            netSession.serverLobby.setWorldSnapshot(new AdventureNetEvent(
+                    AdventureNetEvent.Type.MAP_SYNC,
+                    forge.adventure.scene.LobbyScene.buildSyncPayload()));
+
+            // Announce the host player to all connected clients so they render a remote sprite for the host.
+            final forge.adventure.player.AdventurePlayer hostPlayer = WorldSave.getCurrentSave().getPlayer();
+            netSession.serverLobby.broadcastHostJoin(
+                    hostPlayer.getName(), hostPlayer.getWorldPosX(), hostPlayer.getWorldPosY());
+            // Broadcast host sprite/HP so clients can render the correct art immediately.
+            netSession.serverLobby.broadcastHostState(hostPlayer.spriteName(),
+                    String.valueOf(hostPlayer.getLife()));
+        } else if (netSession.isActiveClient() && netSession.client != null
+                && netSession.mySlotIndex >= 0) {
+            // Must send the full 10-field payload (slot, sprite, hp, deck, commander,
+            // lifeMod, handMod, shards, bfCards, cmdCards).  A shorter payload would
+            // overwrite the cached state on the server, causing the host to start the
+            // next battle without this client's commander or gear effects.
+            // mySlotIndex may still be -1 here if the pending PLAYER_JOIN hasn't been
+            // processed yet; in that case we skip — the PLAYER_JOIN handler will send it.
+            try {
+                netSession.client.send(new AdventureNetEvent(
+                        AdventureNetEvent.Type.PLAYER_STATE,
+                        GameStage.buildClientPlayerStatePayload(netSession.mySlotIndex)));
+            } catch (final Exception e) {
+                System.err.println("[AdventureMP] Failed to send PLAYER_STATE: " + e.getMessage());
+            }
+        }
+    }
+
+    /**
+     * Sends a TRADE_REQUEST to the nearest remote player within range.
+     * Called from the "Trade" HUD button when multiplayer is active.
+     * No-op if no partner is within TRADE_RANGE world units.
+     */
+    public void initiateTradeWithNearest() {
+        final AdventureNetSession session = AdventureNetSession.getInstance();
+        if (!session.isMultiplayer || remotePlayers.isEmpty()) return;
+        if (session.tradePartnerSlot >= 0) return; // trade already in progress
+
+        final float myX = player != null ? player.getX() : 0f;
+        final float myY = player != null ? player.getY() : 0f;
+        final float TRADE_RANGE = 300f;
+
+        int nearestSlot = -1;
+        float nearestDist = Float.MAX_VALUE;
+        for (final java.util.Map.Entry<Integer, forge.adventure.character.RemotePlayerSprite> entry : remotePlayers.entrySet()) {
+            final forge.adventure.character.RemotePlayerSprite sprite = entry.getValue();
+            final float dx = sprite.getX() - myX;
+            final float dy = sprite.getY() - myY;
+            final float dist = (float) Math.sqrt(dx * dx + dy * dy);
+            if (dist < nearestDist) {
+                nearestDist = dist;
+                nearestSlot = entry.getKey();
+            }
+        }
+
+        if (nearestSlot < 0 || nearestDist > TRADE_RANGE) {
+            GameHUD.getInstance().addNotification("No player nearby to trade with.");
+            return;
+        }
+
+        final int targetSlot = nearestSlot;
+        final String targetName = session.remotePlayerNames.getOrDefault(targetSlot, "Player " + targetSlot);
+        // Store partner info in TradeScene so the initiator knows who they asked.
+        forge.adventure.scene.TradeScene.instance().enterAsTradePeer(targetSlot, targetName);
+        forge.adventure.scene.TradeScene.instance().setPreviousScene(forge.adventure.scene.GameScene.instance());
+
+        final AdventureNetEvent request = new AdventureNetEvent(
+                AdventureNetEvent.Type.TRADE_REQUEST,
+                new int[]{ session.mySlotIndex, targetSlot });
+        if (session.isActiveHost()) {
+            session.serverLobby.routeTradeEvent(request);
+        } else if (session.isActiveClient() && session.client != null) {
+            try { session.client.send(request); }
+            catch (Exception ex) {
+                System.err.println("[Trade] Failed to send TRADE_REQUEST: " + ex.getMessage());
+            }
+        }
+        GameHUD.getInstance().addNotification("Trade request sent to " + targetName + "...");
     }
 
     @Override
